@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-journal"
+version = "0.1.0"
+description = "Durable, replayable execution for AI agent workflows: crash-safe steps, retries, approvals and an audit trail in SQLite."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+claude = ["anthropic>=1"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+agent-journal = "agent_journal.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
