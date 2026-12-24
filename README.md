@@ -28,7 +28,7 @@ journal.approve(run.id, "publish", by="reviewer")          # resumes; earlier st
 - **Human approval gates.** `ctx.approval(name, request)` pauses the run, with nothing held in memory. Approve or reject later from Python or the CLI, from any process.
 - **Idempotency keys.** `pass_key=True` gives the step a key that stays the same across retries and resumes, so the external API can drop duplicates.
 - **Determinism checks.** If the code changes so that a resumed run would call a different step, or the same step with different inputs, the run stops with `NonDeterminismError` instead of mixing results from two executions. Workflows also carry a version, and a run won't resume on different code unless you allow it.
-- **Leases.** Several worker processes can share one database. A run can be driven by only one worker at a time, and `recover()` picks up runs whose worker died.
+- **Leases with heartbeats and fencing.** Several worker processes can share one database. A run is driven by one worker at a time, a background heartbeat keeps the lease alive through long steps, and `recover()` picks up runs whose worker died. Every takeover bumps a lease epoch, so a worker that stalled and lost its lease has its late writes refused instead of overwriting the new owner's results.
 - **Claude adapter.** `run_agent()` is a full tool-use loop where each turn and each tool call is a step, tools can require approval, and thinking blocks are passed back unchanged.
 - **CLI.** List runs, inspect a run's steps and every attempt, approve or reject gates, resume, recover and cancel.
 
@@ -41,8 +41,9 @@ journal.approve(run.id, "publish", by="reviewer")          # resumes; earlier st
 | Step failed for good (fatal error or retries used up) | `StepFailed` is raised inside the workflow, which can catch it and compensate. Replay raises it again |
 | Code changed under a paused run | `NonDeterminismError` or `VersionMismatch`, never silent mixing |
 | Two workers try to drive one run | The second gets `RunLocked` |
+| A worker stalls past its lease and another takes over | The stalled worker's writes are refused with `LeaseLost`; the step's code may still have run twice |
 
-A worker renews its lease at every step boundary, so a single step must finish within `lease_seconds` (default 5 minutes). Steps run one at a time within a run, and many runs can run in parallel.
+This is **at-least-once execution with an exactly-once journal**, not exactly-once side effects. If the process dies after an external call succeeds but before its result is committed, that call runs again on resume. Only an external system that honours the idempotency key can drop the duplicate. Steps run one at a time within a run, and many runs can run in parallel.
 
 ## Try it (no API key needed)
 
@@ -97,9 +98,14 @@ agent-journal --app app.py:journal reject  RUN GATE [--note TEXT]
 agent-journal --app app.py:journal resume  RUN
 agent-journal --app app.py:journal recover
 agent-journal --db runs.db cancel RUN
+agent-journal --db runs.db prune --older-than-days 30
 ```
 
 Without `--app`, `approve` records the decision and a worker picks the run up later. Add `--json` to any command for machine-readable output.
+
+## Data and retention
+
+The journal stores a fingerprint of each step's inputs and the step's full result, which for an agent means model responses and tool outputs, in plain text in one SQLite file. Treat that file like the prompts it holds: keep it off shared disks, and set a retention limit with `agent-journal prune --older-than-days N` (finished runs only).
 
 ## Overhead
 
@@ -107,8 +113,8 @@ Without `--app`, `approve` records the decision and a worker picks the run up la
 
 | | per step |
 |---|---|
-| new step (journaled and committed) | 0.20 ms |
-| replayed step | 0.05 ms |
+| new step (journaled and committed) | 0.24 ms |
+| replayed step | 0.06 ms |
 
 Against model calls that take seconds, the cost is noise.
 
@@ -122,10 +128,17 @@ Against model calls that take seconds, the cost is noise.
 ## Tests
 
 ```bash
-pytest -q    # 31 tests
+pytest -q    # 36 tests
 ```
 
 These include a real crash test: a child process is killed with `os._exit` in the middle of a step, and a second process recovers the run. The test then checks exactly which side effects ran once and which ran twice.
+
+## Limits and how it compares
+
+- It is a single-host library on SQLite, not a service. It has no distributed task queue, timers, signals or workflow history UI. [Temporal](https://temporal.io) and similar engines provide those, with a server to run. agent-journal is for an agent process that needs crash safety without that infrastructure.
+- The Claude adapter is tested against a scripted client. It has not been run against the live API in CI, and there are no provider contract tests yet.
+- The overhead numbers come from no-op steps on one small machine. Throughput under many concurrent workers, and recovery time at scale, are not measured.
+- Idempotency is only as strong as the external API's support for the key. Reconciling an external system after a crash is left to the workflow.
 
 ## License
 
