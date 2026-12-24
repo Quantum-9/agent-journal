@@ -129,6 +129,12 @@ def cmd_cancel(j: Journal, args) -> int:
     return 0
 
 
+def cmd_prune(j: Journal, args) -> int:
+    n = j.store.prune(j.clock() - args.older_than_days * 86400)
+    print(json.dumps({"deleted": n}) if args.json else f"deleted {n} finished runs")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agent-journal", description=__doc__)
     p.add_argument("--db", help="path to the journal database")
@@ -156,6 +162,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("recover", help="resume runs whose worker died (needs --app)")
     s = sub.add_parser("cancel", help="cancel a run")
     s.add_argument("run")
+    s = sub.add_parser("prune", help="delete finished runs older than N days (journals hold prompts and outputs)")
+    s.add_argument("--older-than-days", type=float, required=True)
     return p
 
 
@@ -167,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
             raise JournalError(f"{args.cmd} needs --app so the workflow code can be loaded")
         handlers = {
             "runs": cmd_runs, "show": cmd_show, "resume": cmd_resume, "recover": cmd_recover,
-            "cancel": cmd_cancel,
+            "cancel": cmd_cancel, "prune": cmd_prune,
             "approve": lambda jj, a: cmd_decide(jj, a, True),
             "reject": lambda jj, a: cmd_decide(jj, a, False),
         }
