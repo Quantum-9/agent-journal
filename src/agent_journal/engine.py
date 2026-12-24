@@ -13,6 +13,11 @@ Guarantees, stated plainly:
 * A step that was running when the process died runs again on resume
   (at-least-once). Pass ``pass_key=True`` and hand the key to the external
   API so a repeated call is recognised and not applied twice.
+* While a run is being driven, a heartbeat thread keeps its lease alive, so
+  a long step is not taken over. If a worker loses its lease anyway (it was
+  paused or cut off long enough for another worker to take over), its late
+  writes carry a stale lease epoch and are refused with LeaseLost, so they can
+  never overwrite the new owner's results.
 * If the workflow takes a different path on replay (a step's name or inputs
   differ from the journal), the run stops with NonDeterminismError rather
   than mixing results from two different executions.
@@ -25,13 +30,14 @@ import json
 import os
 import random
 import socket
+import threading
 import time
 import uuid as uuidlib
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from .retry import NO_RETRY, RetryPolicy
-from .store import TERMINAL, RunRow, Store
+from .store import TERMINAL, Fence, LeaseLost, RunRow, Store
 
 
 # -- errors ----------------------------------------------------------------
@@ -45,10 +51,6 @@ class NonDeterminismError(JournalError):
 
 class RunLocked(JournalError):
     """Another worker holds this run's lease."""
-
-
-class LeaseLost(JournalError):
-    """This worker's lease expired and someone else may now own the run."""
 
 
 class VersionMismatch(JournalError):
@@ -130,8 +132,9 @@ class _Workflow:
 
 # -- the context a workflow receives ----------------------------------------
 class Context:
-    def __init__(self, journal: "Journal", run: RunRow):
+    def __init__(self, journal: "Journal", run: RunRow, fence: Fence):
         self._j = journal
+        self._fence = fence
         self.run_id = run.id
         self.input = run.input
         self._seq = 0
@@ -144,7 +147,7 @@ class Context:
         return self._j.store.get_step(self.run_id, self._seq + 1) is not None
 
     def _next(self) -> int:
-        self._j._checkpoint(self.run_id)
+        self._j._checkpoint(self.run_id, self._fence)
         self._seq += 1
         return self._seq
 
@@ -171,7 +174,8 @@ class Context:
         if row is not None and (row.name != name or row.fingerprint != fp):
             raise NonDeterminismError(f"step {seq} was {row.name!r} when it was interrupted, now {name!r}")
 
-        store.begin_step(self.run_id, seq, name, "step", fp)
+        f = self._fence
+        store.begin_step(self.run_id, seq, name, "step", fp, fence=f)
         policy = retry or self._j.default_retry
         if pass_key:
             kwargs = {**kwargs, "idempotency_key": self.idempotency_key(seq)}
@@ -180,7 +184,7 @@ class Context:
         while True:
             attempt += 1
             failures_left = policy.max_attempts - failures
-            store.begin_attempt(self.run_id, seq, attempt)
+            store.begin_attempt(self.run_id, seq, attempt, fence=f)
             try:
                 value = _plain(fn(*args, **kwargs))
             except (_Suspend, _Cancelled):
@@ -190,14 +194,14 @@ class Context:
                 error = f"{type(exc).__name__}: {exc}"[:2000]
                 if policy.is_retryable(exc) and failures_left > 1:
                     wait = policy.delay(failures, self._j.rng)
-                    store.attempt_failed(self.run_id, seq, attempt, error, wait)
+                    store.attempt_failed(self.run_id, seq, attempt, error, wait, fence=f)
                     self._j.sleep(wait)
                     continue
-                store.attempt_failed(self.run_id, seq, attempt, error, None)
-                store.finish_step(self.run_id, seq, error=error)
+                store.attempt_failed(self.run_id, seq, attempt, error, None, fence=f)
+                store.finish_step(self.run_id, seq, error=error, fence=f)
                 self.executed += 1
                 raise StepFailed(name, error) from exc
-            store.finish_step(self.run_id, seq, result=value)
+            store.finish_step(self.run_id, seq, result=value, fence=f)
             self.executed += 1
             return value
 
@@ -213,8 +217,8 @@ class Context:
         fp = fingerprint(name, (request,), {})
         row = store.get_step(self.run_id, seq)
         if row is None:
-            store.begin_step(self.run_id, seq, name, "approval", fp)
-            store.set_step_status(self.run_id, seq, "waiting", {"request": request})
+            store.begin_step(self.run_id, seq, name, "approval", fp, fence=self._fence)
+            store.set_step_status(self.run_id, seq, "waiting", {"request": request}, fence=self._fence)
             raise _Suspend(name)
         if row.kind != "approval" or row.name != name or row.fingerprint != fp:
             raise NonDeterminismError(f"step {seq} was {row.kind} {row.name!r} in the journal, now approval {name!r}")
@@ -239,8 +243,10 @@ class Context:
 class Journal:
     def __init__(self, path: str, *, owner: str | None = None, lease_seconds: float = 300.0,
                  default_retry: RetryPolicy | None = None, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.time, rng: random.Random | None = None):
+                 clock: Callable[[], float] = time.time, rng: random.Random | None = None,
+                 heartbeat: bool = True):
         self.store = Store(path, clock=clock)
+        self.heartbeat = heartbeat
         self.owner = owner or f"{socket.gethostname()}:{os.getpid()}:{uuidlib.uuid4().hex[:6]}"
         self.lease_seconds = lease_seconds
         self.default_retry = default_retry or RetryPolicy()
@@ -282,8 +288,11 @@ class Journal:
         run = self._require(run_id)
         if run.status in TERMINAL:
             return RunResult.from_row(run)
-        if not self.store.acquire(run_id, self.owner, self.lease_seconds):
+        epoch = self.store.acquire(run_id, self.owner, self.lease_seconds)
+        if epoch is None:
             raise RunLocked(f"run {run_id} is being driven by {run.owner}")
+        fence: Fence = (self.owner, epoch)
+        beat = _Heartbeat(self, run_id, fence) if self.heartbeat else None
         try:
             run = self._require(run_id)
             wf = self._lookup(run.workflow)
@@ -291,33 +300,35 @@ class Journal:
                 raise VersionMismatch(
                     f"run {run_id} was started with {run.workflow} v{run.version}, this process has v{wf.version}"
                 )
-            self.store.set_status(run_id, "running")
-            ctx = Context(self, run)
+            self.store.set_status(run_id, "running", fence=fence)
+            ctx = Context(self, run, fence)
             try:
                 result = wf.fn(ctx, **run.input)
                 result = _plain(result)
             except _Suspend as s:
-                self.store.set_status(run_id, "waiting", waiting_on=s.gate)
+                self.store.set_status(run_id, "waiting", waiting_on=s.gate, fence=fence)
             except _Cancelled:
                 pass  # status already says cancelled
             except LeaseLost:
                 raise
             except Exception as exc:
-                self.store.set_status(run_id, "failed", error=f"{type(exc).__name__}: {exc}"[:2000])
+                self.store.set_status(run_id, "failed", error=f"{type(exc).__name__}: {exc}"[:2000], fence=fence)
             else:
-                self.store.set_status(run_id, "completed", result=result)
+                self.store.set_status(run_id, "completed", result=result, fence=fence)
             self.store.add_event(run_id, None, "execution_summary",
                                  {"replayed": ctx.replayed, "executed": ctx.executed, "owner": self.owner})
             return RunResult.from_row(self._require(run_id))
         finally:
-            self.store.release(run_id, self.owner)
+            if beat is not None:
+                beat.stop()
+            self.store.release(run_id, fence)
 
-    def _checkpoint(self, run_id: str) -> None:
+    def _checkpoint(self, run_id: str, fence: Fence) -> None:
         """Called at every step boundary: keep the lease and notice cancellation."""
         run = self._require(run_id)
         if run.status == "cancelled":
             raise _Cancelled()
-        if not self.store.renew(run_id, self.owner, self.lease_seconds):
+        if not self.store.renew(run_id, fence, self.lease_seconds):
             raise LeaseLost(f"lost the lease on run {run_id}")
 
     def recover(self) -> list[RunResult]:
@@ -367,3 +378,33 @@ class Journal:
         if run is None:
             raise JournalError(f"no run with id {run_id!r}")
         return run
+
+
+class _Heartbeat:
+    """Renews a run's lease in the background while its workflow is executing.
+
+    It renews every third of the lease, so a step may take far longer than
+    lease_seconds. If a renewal fails (the lease already expired and another
+    worker took the run), it stops; the next fenced write then raises LeaseLost.
+    """
+
+    def __init__(self, journal: Journal, run_id: str, fence: Fence):
+        self._j, self._run_id, self._fence = journal, run_id, fence
+        self._stop = threading.Event()
+        self.lost = False
+        self._thread = threading.Thread(target=self._loop, name=f"lease-{run_id}", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        interval = max(0.01, self._j.lease_seconds / 3)
+        while not self._stop.wait(interval):
+            try:
+                if not self._j.store.renew(self._run_id, self._fence, self._j.lease_seconds):
+                    self.lost = True
+                    return
+            except Exception:  # a locked or closed database: try again next beat
+                continue
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
