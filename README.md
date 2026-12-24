@@ -116,6 +116,19 @@ The **live-demo** workflow runs it on GitHub with an `OPENAI_API_KEY`
 repository secret. CI runs the same script against a stub API, so the checks
 themselves are tested on every push.
 
+Result on December 24, 2026, with `gpt-6.1-terra` at low reasoning effort, three
+independent runs on a GitHub-hosted runner: **all seven checks passed in all
+three runs.** Each run took 4 model turns. The worker was killed after 2 API
+calls; the recovery replayed those turns from the journal and made only the
+remaining 2 calls, so the model was called 4 times for 4 turns. The 5 tool
+calls (one listing, three stock lookups, one order) each ran once, and exactly
+one order for 40 units went to Bergen, the only warehouse with enough stock.
+
+This is three runs of one small task on one model, crashing at one point
+between steps. It shows the replay and the side-effect guarantee working with a
+real model's real responses. It does not cover a crash in the middle of a tool
+call (the engine's crash test covers that offline), long runs, or load.
+
 ## CLI
 
 ```
