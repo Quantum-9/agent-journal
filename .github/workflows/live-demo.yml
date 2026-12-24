@@ -1,0 +1,54 @@
+name: live-demo
+
+# Started by hand from the Actions tab. Runs examples/openai_live_demo.py against
+# a real OpenAI model using the OPENAI_API_KEY repository secret: the worker is
+# killed mid-run, a fresh process recovers it, and the script checks that no
+# model turn or tool call ran twice.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "OpenAI model id"
+        required: true
+      reasoning_effort:
+        description: "Reasoning effort (none, minimal, low, medium, high)"
+        required: true
+        default: "low"
+      runs:
+        description: "How many independent runs"
+        required: true
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      MODEL: ${{ inputs.model }}
+      EFFORT: ${{ inputs.reasoning_effort }}
+      RUNS: ${{ inputs.runs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the key is set
+        run: test -n "$OPENAI_API_KEY" || { echo "Add an OPENAI_API_KEY repository secret first."; exit 1; }
+      - run: pip install -e ".[openai]"
+      - name: Crash, recover and check
+        run: |
+          set +e
+          failed=0
+          echo "## agent-journal live demo: $MODEL" >> "$GITHUB_STEP_SUMMARY"
+          for i in $(seq 1 "$RUNS"); do
+            out=$(python examples/openai_live_demo.py --model "$MODEL" --effort "$EFFORT")
+            code=$?
+            echo "$out"
+            { echo; echo "### Run $i (exit $code)"; echo '```json'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            [ $code -eq 0 ] || failed=1
+          done
+          exit $failed

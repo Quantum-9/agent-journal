@@ -86,7 +86,35 @@ agent-journal --app examples/claude_agent.py:journal runs
 agent-journal --app examples/claude_agent.py:journal approve <run-id> <gate> --by you
 ```
 
-The adapter uses `claude-opus-5-5` with adaptive thinking, effort control, prompt caching and server-side refusal fallbacks. Its tests drive it with a scripted client, so CI needs no key. It has not yet been run against the live API in CI.
+The adapter uses `claude-opus-5-5` with adaptive thinking, effort control, prompt caching and server-side refusal fallbacks. Its tests drive it with a scripted client, so CI needs no key. It has not been run against the live API; the OpenAI adapter below has a live check.
+
+## With OpenAI
+
+```bash
+pip install -e ".[openai]"
+export OPENAI_API_KEY=...
+python examples/openai_live_demo.py --model MODEL_ID
+```
+
+`agent_journal.adapters.openai.run_agent` is the same loop on the Responses
+API: each model turn and each tool call is a journaled step, and turns are
+chained with `previous_response_id`, whose value is stored in the journal so a
+resumed run continues the same conversation.
+
+`examples/openai_live_demo.py` is a live check, not a demo script with canned
+answers. It gives a real model a small stock question with three tools and one
+side effect (placing an order), kills the worker just before its third model
+call, recovers the run in a fresh process, and then checks from what the tools
+and the client wrote to disk that:
+
+- the run completed with the right answer,
+- the order was placed exactly once,
+- every tool call ran exactly once across both processes,
+- no model turn was sent twice (API calls equal the run's turns).
+
+The **live-demo** workflow runs it on GitHub with an `OPENAI_API_KEY`
+repository secret. CI runs the same script against a stub API, so the checks
+themselves are tested on every push.
 
 ## CLI
 
@@ -128,7 +156,7 @@ Against model calls that take seconds, the cost is noise.
 ## Tests
 
 ```bash
-pytest -q    # 36 tests
+pytest -q    # 42 tests
 ```
 
 These include a real crash test: a child process is killed with `os._exit` in the middle of a step, and a second process recovers the run. The test then checks exactly which side effects ran once and which ran twice.
@@ -136,7 +164,7 @@ These include a real crash test: a child process is killed with `os._exit` in th
 ## Limits and how it compares
 
 - It is a single-host library on SQLite, not a service. It has no distributed task queue, timers, signals or workflow history UI. [Temporal](https://temporal.io) and similar engines provide those, with a server to run. agent-journal is for an agent process that needs crash safety without that infrastructure.
-- The Claude adapter is tested against a scripted client. It has not been run against the live API in CI, and there are no provider contract tests yet.
+- The Claude adapter is tested against a scripted client only. The OpenAI adapter has a live crash-and-resume check, run by hand, not on every push. Neither has provider contract tests.
 - The overhead numbers come from no-op steps on one small machine. Throughput under many concurrent workers, and recovery time at scale, are not measured.
 - Idempotency is only as strong as the external API's support for the key. Reconciling an external system after a crash is left to the workflow.
 
