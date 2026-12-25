@@ -1,7 +1,9 @@
 """A Claude tool-use agent loop where every model call and tool call is a journaled step.
 
 If the process dies on turn 7, resuming the run replays turns 1 to 6 from the
-journal: no tokens are spent again and no tool runs twice. Tools marked
+journal: no tokens are spent again and no finished tool call runs again. A tool
+call interrupted mid-way runs again on resume (at-least-once), so side-effecting
+tools get an idempotency key. Tools marked
 ``requires_approval`` pause the run until a person approves that exact call.
 
 Needs the optional dependency (pip install "agent-journal[claude]") and

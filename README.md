@@ -29,7 +29,7 @@ journal.approve(run.id, "publish", by="reviewer")          # resumes; earlier st
 - **Idempotency keys.** `pass_key=True` gives the step a key that stays the same across retries and resumes, so the external API can drop duplicates.
 - **Determinism checks.** If the code changes so that a resumed run would call a different step, or the same step with different inputs, the run stops with `NonDeterminismError` instead of mixing results from two executions. Workflows also carry a version, and a run won't resume on different code unless you allow it.
 - **Leases with heartbeats and fencing.** Several worker processes can share one database. A run is driven by one worker at a time, a background heartbeat keeps the lease alive through long steps, and `recover()` picks up runs whose worker died. Every takeover bumps a lease epoch, so a worker that stalled and lost its lease has its late writes refused instead of overwriting the new owner's results.
-- **Claude adapter.** `run_agent()` is a full tool-use loop where each turn and each tool call is a step, tools can require approval, and thinking blocks are passed back unchanged.
+- **Claude and OpenAI adapters.** `run_agent()` is a full tool-use loop where each turn and each tool call is a step and tools can require approval. The Claude adapter passes thinking blocks back unchanged; the OpenAI adapter uses the Responses API and chains turns with `previous_response_id`.
 - **CLI.** List runs, inspect a run's steps and every attempt, approve or reject gates, resume, recover and cancel.
 
 ## Guarantees, stated plainly
@@ -125,8 +125,8 @@ calls (one listing, three stock lookups, one order) each ran once, and exactly
 one order for 40 units went to Bergen, the only warehouse with enough stock.
 
 This is three runs of one small task on one model, crashing at one point
-between steps. It shows the replay and the side-effect guarantee working with a
-real model's real responses. It does not cover a crash in the middle of a tool
+between steps. It shows replay working with a real model's real responses, and
+that a crash between steps doesn't repeat the side effect. It does not cover a crash in the middle of a tool
 call (the engine's crash test covers that offline), long runs, or load.
 
 ## CLI
